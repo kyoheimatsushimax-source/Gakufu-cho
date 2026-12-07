@@ -107,6 +107,9 @@ input[type=text]{border:1px solid var(--line);border-radius:8px;background:#fff;
 <div class="sheet" id="shLib"><div>
   <h2>曲の一覧<button data-close>とじる</button></h2>
   <div id="songs"></div>
+  <h3>ピアノの音</h3>
+  <div class="bt"><button id="sndRec">録音のピアノ</button><button id="sndSyn">合成音（軽い）</button></div>
+  <p class="lab">録音のピアノ音：<a href="https://rytmenpinne.wordpress.com/sounds-and-such/salamander-grandpiano/" target="_blank" rel="noopener">Salamander Grand Piano</a>（Alexander Holm作）を22音に絞り、3.5秒に短縮・モノラル化・音量調整して使用。ライセンス：<a href="https://creativecommons.org/licenses/by/3.0/deed.ja" target="_blank" rel="noopener">CC BY 3.0</a></p>
   <h3>楽譜データを取り込む</h3>
   <p class="lab">Claudeのチャットで楽譜の写真から作ったデータ（.json）を選ぶか、下に貼り付けてください。</p>
   <input type="file" id="file" accept=".json,application/json,text/plain">
@@ -240,11 +243,12 @@ function rangeChanged(){if(+$('rb').value<+$('ra').value)$('rb').value=$('ra').v
 let AC=null,OUT=null,BUS=null;
 const ACT=new Set(),MAXV=160;
 function audio(){ // タップ直後に同期で呼ぶ（iPhoneの音声許可のため）
-  if(AC&&AC.state==='closed'){AC=null;BUS=null;ACT.clear()}
+  if(AC&&AC.state==='closed'){AC=null;BUS=null;ACT.clear();pianoReset()}
   if(!AC){
     AC=new (window.AudioContext||window.webkitAudioContext)();const c=AC.createDynamicsCompressor();OUT=AC.createGain();OUT.gain.value=.9;OUT.connect(c).connect(AC.destination);
     try{if(navigator.audioSession)navigator.audioSession.type='playback'}catch(e){}
     try{const b=AC.createBufferSource();b.buffer=AC.createBuffer(1,1,22050);b.connect(AC.destination);b.onended=()=>{try{b.disconnect()}catch(e){}};b.start(0)}catch(e){}
+    pianoLoad();
     AC.onstatechange=()=>{if(P.on&&AC&&AC.state!=='running'){pause();toast('音が中断されたので一時停止しました')}};
   }
   if(AC.state!=='running'){try{const p=AC.resume();if(p&&p.catch)p.catch(()=>{})}catch(e){}}
@@ -254,7 +258,7 @@ async function audioReady(){
   audio();
   for(let i=0;i<15&&AC.state!=='running';i++)await sleep(100);
   if(AC.state!=='running'){ // 電話や他アプリで止まったまま戻らないときは作り直す
-    const old=AC;AC=null;BUS=null;ACT.clear();try{await old.close()}catch(e){}
+    const old=AC;AC=null;BUS=null;ACT.clear();pianoReset();try{await old.close()}catch(e){}
     audio();for(let i=0;i<10&&AC.state!=='running';i++)await sleep(100);
   }
   return AC.state==='running';
@@ -266,11 +270,42 @@ function killBus(fade=.04){
   for(const v of [...ACT])if(v.dest===b)v.kill(n+fade+.01);
   setTimeout(()=>{try{b.disconnect()}catch(e){}},(fade+.3)*1000);
 }
+/* 録音ピアノ：Salamander Grand Piano（Alexander Holm, CC BY 3.0）。22音を1本のmp3に3.5秒ずつ並べ、間の音は再生速度で高さを合わせる */
+const PS={notes:[33,36,39,42,45,48,51,54,57,60,63,66,69,72,75,78,81,84,87,90,93,96],slot:3.5,buf:null,ctx:null,on:[],state:'idle',p:null,
+  mode:(()=>{try{return localStorage.getItem('gakufucho.pianoSound')==='synth'?'synth':'rec'}catch(e){return'rec'}})()};
+let pianoRaw=null,pianoFetchP=null;
+function pianoFetch(){ // 失敗したら次回やり直せるようにする
+  if(pianoRaw)return Promise.resolve(pianoRaw);
+  if(!pianoFetchP)pianoFetchP=fetch('./piano.mp3').then(r=>{if(!r.ok)throw new Error('piano.mp3 '+r.status);return r.arrayBuffer()}).then(b=>{pianoRaw=b;return b}).catch(e=>{pianoFetchP=null;throw e});
+  return pianoFetchP;
+}
+function pianoReset(){PS.buf=null;PS.ctx=null;if(PS.state!=='fail')PS.state='idle';PS.p=null}
+function pianoLoad(){
+  if(PS.mode!=='rec'||!AC||PS.state==='fail')return Promise.resolve();
+  if(PS.p)return PS.p;
+  PS.state='loading';const ctx=AC;let me;
+  me=PS.p=pianoFetch().then(raw=>new Promise((res,rej)=>{const r=ctx.decodeAudioData(raw.slice(0),res,rej);if(r&&r.catch)r.catch(()=>{})}))
+    .then(buf=>{
+      if(ctx!==AC||PS.mode!=='rec'||PS.p!==me)return;
+      const d=buf.getChannelData(0),sr=buf.sampleRate,L=Math.floor(PS.slot*sr);
+      PS.on=PS.notes.map((_,i)=>{const s0=i*L,e=Math.min(d.length,s0+Math.floor(.4*sr));let pk=0;for(let j=s0;j<e;j++)pk=Math.max(pk,Math.abs(d[j]));
+        let j=s0;while(j<e&&Math.abs(d[j])<pk*.05)j++;return Math.max(0,(j-s0)/sr-.002)});
+      PS.buf=buf;PS.ctx=ctx;PS.state='ready';
+    })
+    .catch(e=>{if(ctx!==AC||PS.p!==me)return;console.error(e);PS.state='fail';PS.p=null;toast('ピアノの録音音を読み込めないので、合成音で鳴らします')});
+  return PS.p;
+}
 function voice(kind,m,t,dur,pizz,dest){
   if(!AC)return;dest=dest||OUT;if(!dest||ACT.size>=MAXV)return;
   const f=440*Math.pow(2,(m-69)/12),g=AC.createGain(),nodes=[g],oscs=[];
   const O=()=>{const o=AC.createOscillator();nodes.push(o);oscs.push(o);return o},N=x=>{nodes.push(x);return x};
-  if(kind==='piano'){
+  if(kind==='piano'&&PS.mode==='rec'&&PS.buf&&PS.ctx===AC){
+    let bi=0,bd=999;PS.notes.forEach((x,i)=>{const dd=Math.abs(m-x);if(dd<bd){bd=dd;bi=i}});
+    const rate=Math.pow(2,(m-PS.notes[bi])/12),off=bi*PS.slot+PS.on[bi],avail=(PS.slot-PS.on[bi]-.02)/rate,h=Math.max(dur,.1),vel=1.1;
+    const src=AC.createBufferSource();nodes.push(src);oscs.push(src);src.buffer=PS.buf;src.playbackRate.value=rate;src.connect(g);
+    g.gain.setValueAtTime(vel,t);g.gain.setValueAtTime(vel,t+h);g.gain.setTargetAtTime(.0001,t+h,.07); // 鍵盤を離すとダンパーで止まる
+    src.start(t,off);src.stop(t+Math.min(h+.45,avail));
+  }else if(kind==='piano'){
     const o=O(),o2=O(),g2=N(AC.createGain()),lp=N(AC.createBiquadFilter());
     o.type='triangle';o.frequency.value=f;o2.type='sine';o2.frequency.value=f*2;g2.gain.value=.35;lp.type='lowpass';lp.frequency.value=Math.min(f*8,9000);
     o.connect(lp);o2.connect(g2);g2.connect(lp);lp.connect(g);const h=Math.max(dur,.12);
@@ -321,6 +356,7 @@ async function play(fromB){
   try{
     const ok=await audioReady();if(g!==P.gen)return; // 待っている間に停止・曲替えなどが押された
     if(!ok){toast('音が出せません。もう一度 ▶ を押してください');return}
+    if(PS.mode==='rec'&&PS.state!=='ready'&&PS.state!=='fail'){toast('ピアノの音を準備しています…');await Promise.race([pianoLoad(),sleep(6000)]);if(g!==P.gen)return}
     clearInterval(timer);timer=null;
     const a=(+$('ra').value-1)*BT,b=+$('rb').value*BT,st=(fromB!=null&&fromB>=a&&fromB<b)?fromB:a,now=AC.currentTime+.12,spb=60/P.tempo;
     if(st===a){stepI=-1;clearLit()}
@@ -451,7 +487,10 @@ $('ra').onchange=rangeChanged;$('rb').onchange=()=>{if(+$('rb').value<+$('ra').v
 $('rall').onclick=()=>{$('ra').value=1;$('rb').value=NM;rangeChanged()};
 $('loop').onclick=()=>{P.loop=!P.loop;$('loop').classList.toggle('on',P.loop)};
 $('cin').onclick=()=>{P.cin=!P.cin;$('cin').classList.toggle('on',P.cin)};
-$('bLib').onclick=()=>{stop();drawLib();$('shLib').classList.add('show')};
+function drawSnd(){$('sndRec').className=PS.mode==='rec'?'on':'';$('sndSyn').className=PS.mode==='synth'?'on':''}
+function setSnd(m){PS.mode=m;try{localStorage.setItem('gakufucho.pianoSound',m)}catch(e){}if(m==='rec'){if(PS.state==='fail'){PS.state='idle';PS.p=null}audio();pianoLoad()}else pianoReset();drawSnd();toast(m==='rec'?'録音のピアノ音にしました':'合成音にしました')}
+$('sndRec').onclick=()=>setSnd('rec');$('sndSyn').onclick=()=>setSnd('synth');
+$('bLib').onclick=()=>{stop();drawLib();drawSnd();$('shLib').classList.add('show')};
 $('bEdit').onclick=()=>{stop();const on=document.body.classList.toggle('edit');$('bEdit').classList.toggle('on',on);toast(on?'なおしたい音をタップしてください':'なおすモードを終わりました')};
 document.querySelectorAll('.sheet').forEach(s=>{s.onclick=e=>{if(e.target===s||e.target.hasAttribute('data-close'))s.classList.remove('show')}});
 document.addEventListener('visibilitychange',()=>{
